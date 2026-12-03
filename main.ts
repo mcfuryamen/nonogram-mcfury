@@ -1,5 +1,7 @@
 // Nonogram solver — entry for nonogram-solver-01-run-20261202 (@mcfury).
 // v2: v1 + belief-propagation-guided DFS for the medium/large tiers.
+// v3: v2 + sweep-30 near-miss attempt + root limited-discrepancy attempt
+// (see solvePuzzleBP; beliefs still never fix a cell).
 //
 // Strategy (written from scratch for this entry):
 //   1. Exact line solving: for each row/column, a forward/backward DP over the
@@ -31,6 +33,19 @@
 //     so fall back to branching on the single most extreme-belief cell.
 //   attempt 2 ("place", only if attempt 1 fails): the v1 placement branch,
 //     but each line's placements are tried in order of BP agreement.
+//
+// v3 addition (large tier only, area > 1200; same no-hard-locking rule —
+// beliefs only ORDER the search, never fix a cell):
+//   attempt 3 ("sweep-30", only when the best partial grid after attempts
+//     1-2 has bestUnknown <= 10): a fresh BP run of 30 sweeps instead of 60
+//     (beliefs are sweep-count sensitive — 30 sweeps solved practice-i008
+//     in research where 60 failed), then margin branching under the
+//     30-sweep beliefs. Fires only on near-miss puzzles, so it costs
+//     almost nothing elsewhere.
+//   (MEASURED AND REMOVED: a 4th "lds" attempt — margin branching with the
+//     top two root placements swapped — converted 0/14 unsolved puzzles
+//     across 9 sets while adding 30k line solves per failure and pushing
+//     worst wall to 30.65 s / 51% of budget. See BUILD_LOG-v3.md.)
 // Probing inside the guided search runs only when unknowns <= 300 (probing
 // a 4,000-unknown root burns the whole budget in a few nodes).
 // Small puzzles (area <= 1200) keep the exact v1 path: they solve in a
@@ -636,12 +651,14 @@ function lineCavity(clue, lw0, lw1, fixed) {
 // Belief propagation on one puzzle. grid: Int8Array, UNKNOWN/FILLED/EMPTY
 // (fixed cells from exact propagation). `work` is the shared {lineSolves}
 // counter: each lineCavity call is charged BP_WORK_PER_CALL line solves,
-// so the global work cap still bounds the run's wall time. Returns
+// so the global work cap still bounds the run's wall time. `sweeps`
+// (default BP_SWEEPS = 60) lets v3 re-run BP with 30 sweeps for the
+// near-miss attempt. Returns
 // {belief, contradiction, sweeps, calls}.
 const BP_SWEEPS = 60;
 const BP_LAMBDA = 0.5;
 const BP_WORK_PER_CALL = 2;
-function runBP(puzzle, grid, work) {
+function runBP(puzzle, grid, work, sweeps = BP_SWEEPS) {
   const { width: W, height: H, rows, cols } = puzzle;
   const area = W * H;
   const belief = new Float64Array(area).fill(0.5);
@@ -660,7 +677,7 @@ function runBP(puzzle, grid, work) {
   let done = 0;
   let contradiction = false;
   let calls = 0;
-  for (let sw = 0; sw < BP_SWEEPS; sw++) {
+  for (let sw = 0; sw < sweeps; sw++) {
     done = sw + 1;
     for (let y = 0; y < H && !contradiction; y++) {
       for (let x = 0; x < W; x++) {
@@ -987,10 +1004,15 @@ function solvePuzzle(puzzle, globalWork) {
 // Medium/large tiers (area > 1200): BP-guided DFS. Root propagation first;
 // if it stalls, one BP run (charged to the shared work counter), then two
 // guided attempts sharing the root beliefs — "margin" first, "place" if
-// the first fails. Each attempt gets BP_ATTEMPT_BUDGET line solves from
+// the first fails. v3 adds, only when still unsolved AND the best partial
+// grid is a near-miss (bestUnknown <= BP_NEAR_MISS_MAX): attempt 3
+// ("sweep-30" — a fresh 30-sweep BP run, then margin branching under
+// those beliefs). Each attempt gets BP_ATTEMPT_BUDGET line solves from
 // the shared counter, capped by the global cap, so the whole run's wall
 // stays bounded. Returns the solved grid, else the fewest-unknown grid
-// seen across both attempts.
+// seen across all attempts.
+const BP_SWEEP30 = 30;
+const BP_NEAR_MISS_MAX = 10;
 function solvePuzzleBP(puzzle, globalWork) {
   const { width: W, height: H } = puzzle;
   const area = W * H;
@@ -1009,17 +1031,28 @@ function solvePuzzleBP(puzzle, globalWork) {
   let best = grid.slice();
   let bestUnknown = countUnknown(grid);
   let nodes = 0;
-  const attempts = [
-    (p, g) => branchMarginGuided(p, g, belief),
-    (p, g) => branchPlaceGuided(p, g, belief),
-  ];
-  for (const branch of attempts) {
-    if (work.lineSolves >= GLOBAL_LINE_SOLVE_CAP) break;
+  const runAttempt = (branch) => {
+    if (work.lineSolves >= GLOBAL_LINE_SOLVE_CAP) return null;
     const budget = Math.min(work.lineSolves + BP_ATTEMPT_BUDGET, GLOBAL_LINE_SOLVE_CAP);
     const r = dfsGuided(puzzle, grid, work, budget, branch);
     nodes += r.nodes;
     if (r.bestUnknown < bestUnknown) { bestUnknown = r.bestUnknown; best = r.grid; }
-    if (r.solved) return { grid: r.grid, solved: true, work: work.lineSolves, nodes, bestUnknown: 0 };
+    return r;
+  };
+  // Attempt 1: margin under 60-sweep beliefs.
+  let r = runAttempt((p, g) => branchMarginGuided(p, g, belief));
+  if (r && r.solved) return { grid: r.grid, solved: true, work: work.lineSolves, nodes, bestUnknown: 0 };
+  // Attempt 2: place under 60-sweep beliefs.
+  r = runAttempt((p, g) => branchPlaceGuided(p, g, belief));
+  if (r && r.solved) return { grid: r.grid, solved: true, work: work.lineSolves, nodes, bestUnknown: 0 };
+  // Attempt 3 (v3, near-miss only): fresh 30-sweep BP, margin under it.
+  if (bestUnknown <= BP_NEAR_MISS_MAX) {
+    const bp30 = runBP(puzzle, grid, work, BP_SWEEP30);
+    if (!bp30.contradiction) {
+      const belief30 = bp30.belief;
+      r = runAttempt((p, g) => branchMarginGuided(p, g, belief30));
+      if (r && r.solved) return { grid: r.grid, solved: true, work: work.lineSolves, nodes, bestUnknown: 0 };
+    }
   }
   return { grid: best, solved: false, work: work.lineSolves, nodes, bestUnknown };
 }
